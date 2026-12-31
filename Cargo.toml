@@ -1,0 +1,17 @@
+[package]
+name = "telegram-file-uploader"
+version = "0.1.0"
+edition = "2021"
+description = "Upload a local file to Telegram with an optional thumbnail"
+
+[[bin]]
+name = "telegram-file-uploader"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+dotenvy = "0.15"
+grammers-client = "0.12"
+grammers-mtsender = "0.12"
+grammers-session = "0.12"
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }

@@ -1,1 +1,7 @@
 pyjri/
+.env
+/target/
+Cargo.lock
+*.session
+*.session-*
+*.session.lock
