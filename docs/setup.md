@@ -37,6 +37,13 @@ Then upload a file:
 ./target/release/telegram-file-uploader /path/to/file
 ```
 
+Files larger than 1900 MB (1,900,000,000 bytes) are split into same-directory
+parts named `<original-filename>.part.aa`, `.part.ab`, and so on. Each part is
+uploaded sequentially as a separate Telegram document with the supplied
+caption. The original file and generated parts are retained, including when an
+upload fails, so parts can be retried; `DELETE_SOURCE=true` does not delete
+these generated parts.
+
 Keep `.env` and `.session` files private. Do not paste API credentials or a bot
 token into commands, source control, or chat. Ignore rules do not remove a file
 that Git already tracks; if `.env` is tracked, remove it from version control

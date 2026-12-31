@@ -15,10 +15,11 @@ use std::{
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 const DEFAULT_THUMBNAIL: &str =
     "https://raw.githubusercontent.com/aN4ksaL4y/uploader/refs/heads/main/thumbnail.jpg";
+const MAX_UPLOAD_PART_SIZE: u64 = 1_900_000_000;
 
 struct ApiConfig {
     api_id: i32,
@@ -121,7 +122,7 @@ async fn upload_cli(args: &[String]) -> Result<()> {
     if args.len() > 3 {
         bail!("too many arguments; expected file, optional caption, optional thumbnail URL");
     }
-    upload(&path, &caption, &thumbnail_url).await
+    upload_file(&path, &caption, &thumbnail_url).await
 }
 
 async fn create_session_cli(args: &[String]) -> Result<()> {
@@ -193,7 +194,149 @@ fn clamped_progress(bytes: usize, total: usize) -> f64 {
     }
 }
 
+fn needs_splitting(file_size: u64) -> bool {
+    file_size > MAX_UPLOAD_PART_SIZE
+}
+
 async fn upload(path: &Path, caption: &str, thumbnail_url: &str) -> Result<()> {
+    upload_with_source_deletion(path, caption, thumbnail_url, delete_source_enabled()).await
+}
+
+async fn upload_file(path: &Path, caption: &str, thumbnail_url: &str) -> Result<()> {
+    let source = validate_source(path)?;
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .context("file path must have a UTF-8 filename")?;
+
+    if !needs_splitting(source.size as u64) {
+        return upload(path, caption, thumbnail_url).await;
+    }
+
+    let parts = split_file(path, MAX_UPLOAD_PART_SIZE).await?;
+    println!(
+        "File exceeds 1900 MB; uploading {} parts sequentially. Original and generated parts will be retained.",
+        parts.len()
+    );
+    for (index, part) in parts.iter().enumerate() {
+        println!(
+            "Uploading part {}/{}: {}",
+            index + 1,
+            parts.len(),
+            part.display()
+        );
+        upload_with_source_deletion(part, caption, thumbnail_url, false)
+            .await
+            .with_context(|| format!("uploading part {}", part.display()))?;
+    }
+    Ok(())
+}
+
+async fn split_file(path: &Path, max_part_size: u64) -> Result<Vec<PathBuf>> {
+    if max_part_size == 0 {
+        bail!("maximum part size must be greater than zero");
+    }
+    let source = validate_source(path)?;
+    let original_name = path
+        .file_name()
+        .context("source path must have a filename")?;
+    if original_name.to_str().is_none() {
+        bail!("file path must have a UTF-8 filename");
+    }
+    let source_size = source.size as u64;
+    let part_count = (source_size - 1) / max_part_size + 1;
+    let part_count = usize::try_from(part_count)
+        .context("file requires too many upload parts for this platform")?;
+    let mut part_paths = Vec::with_capacity(part_count);
+    let mut source_file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("opening source file for splitting: {}", path.display()))?;
+    let mut remaining = source_size;
+
+    let split_result: Result<()> = async {
+        for index in 0..part_count {
+            let suffix = part_suffix(index);
+            let mut part_name = path.as_os_str().to_os_string();
+            part_name.push(format!(".part.{suffix}"));
+            let part_path = PathBuf::from(part_name);
+            let mut part_file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+                .await
+                .with_context(|| format!("creating upload part {}", part_path.display()))?;
+            part_paths.push(part_path.clone());
+
+            let part_size = remaining.min(max_part_size);
+            let mut bytes_remaining = part_size;
+            let mut buffer = vec![0_u8; 64 * 1024];
+            while bytes_remaining > 0 {
+                let read_size = usize::try_from(bytes_remaining.min(buffer.len() as u64))
+                    .context("upload part size exceeds platform limits")?;
+                let bytes_read = source_file
+                    .read(&mut buffer[..read_size])
+                    .await
+                    .with_context(|| format!("reading source file {}", path.display()))?;
+                if bytes_read == 0 {
+                    bail!("source file became shorter while it was being split");
+                }
+                part_file
+                    .write_all(&buffer[..bytes_read])
+                    .await
+                    .with_context(|| format!("writing upload part {}", part_path.display()))?;
+                bytes_remaining -= bytes_read as u64;
+            }
+            part_file
+                .flush()
+                .await
+                .with_context(|| format!("flushing upload part {}", part_path.display()))?;
+            remaining -= part_size;
+        }
+        verify_source_unchanged(path, &source)?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = split_result {
+        for part_path in &part_paths {
+            if let Err(cleanup_error) = tokio::fs::remove_file(part_path).await {
+                if cleanup_error.kind() != io::ErrorKind::NotFound {
+                    eprintln!(
+                        "Warning: could not remove incomplete upload part {}: {cleanup_error}",
+                        part_path.display()
+                    );
+                }
+            }
+        }
+        return Err(error);
+    }
+
+    Ok(part_paths)
+}
+
+fn part_suffix(index: usize) -> String {
+    let mut index = index as u128;
+    let mut width = 2_u32;
+    let mut capacity = 26_u128.pow(width);
+    while index >= capacity {
+        index -= capacity;
+        width += 1;
+        capacity = 26_u128.pow(width);
+    }
+
+    let mut suffix = vec![b'a'; width as usize];
+    for character in suffix.iter_mut().rev() {
+        *character += (index % 26) as u8;
+        index /= 26;
+    }
+    String::from_utf8(suffix).expect("lowercase ASCII suffix is valid UTF-8")
+}
+
+async fn upload_with_source_deletion(
+    path: &Path,
+    caption: &str,
+    thumbnail_url: &str,
+    delete_source: bool,
+) -> Result<()> {
     let source = validate_source(path)?;
     let config = api_config()?;
     let peer_name = env::var("ADMIN_USER")
@@ -314,7 +457,7 @@ async fn upload(path: &Path, caption: &str, thumbnail_url: &str) -> Result<()> {
         let sent_successfully = upload_result
             .with_context(|| format!("upload workflow failed for {}", path.display()))?;
 
-        if sent_successfully && delete_source_enabled() {
+        if sent_successfully && delete_source {
             tokio::fs::remove_file(path)
                 .await
                 .with_context(|| format!("removing uploaded source file {}", path.display()))?;
@@ -854,6 +997,78 @@ mod tests {
             default_session_path(false),
             PathBuf::from("telegram.session")
         );
+    }
+
+    #[test]
+    fn upload_part_suffixes_use_sequential_lowercase_letters() {
+        assert_eq!(part_suffix(0), "aa");
+        assert_eq!(part_suffix(25), "az");
+        assert_eq!(part_suffix(26), "ba");
+        assert_eq!(part_suffix(675), "zz");
+        assert_eq!(part_suffix(676), "aaa");
+        assert_eq!(MAX_UPLOAD_PART_SIZE, 1_900_000_000);
+    }
+
+    #[test]
+    fn only_files_larger_than_the_limit_are_split() {
+        assert!(!needs_splitting(MAX_UPLOAD_PART_SIZE - 1));
+        assert!(!needs_splitting(MAX_UPLOAD_PART_SIZE));
+        assert!(needs_splitting(MAX_UPLOAD_PART_SIZE + 1));
+    }
+
+    #[tokio::test]
+    async fn split_file_writes_ordered_parts_and_preserves_source() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "telegram-uploader-split-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("archive.tar");
+        let original = b"abcdefgh";
+        std::fs::write(&source, original).unwrap();
+
+        let parts = split_file(&source, 3).await.unwrap();
+
+        assert_eq!(
+            parts,
+            vec![
+                directory.join("archive.tar.part.aa"),
+                directory.join("archive.tar.part.ab"),
+                directory.join("archive.tar.part.ac"),
+            ]
+        );
+        assert_eq!(tokio::fs::read(&parts[0]).await.unwrap(), b"abc");
+        assert_eq!(tokio::fs::read(&parts[1]).await.unwrap(), b"def");
+        assert_eq!(tokio::fs::read(&parts[2]).await.unwrap(), b"gh");
+        assert_eq!(tokio::fs::read(&source).await.unwrap(), original);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_file_does_not_overwrite_existing_parts() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "telegram-uploader-split-collision-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("archive.tar");
+        let existing_part = directory.join("archive.tar.part.aa");
+        std::fs::write(&source, b"original-data").unwrap();
+        std::fs::write(&existing_part, b"keep-me").unwrap();
+
+        assert!(split_file(&source, 3).await.is_err());
+
+        assert_eq!(tokio::fs::read(&source).await.unwrap(), b"original-data");
+        assert_eq!(tokio::fs::read(&existing_part).await.unwrap(), b"keep-me");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

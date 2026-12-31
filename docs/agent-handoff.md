@@ -1,30 +1,34 @@
 # Agent Handoff
 
 ## Current task
-Provide a safe fresh-terminal setup path for the Rust Telegram uploader, preserving existing credentials and sessions.
+Automatically split inputs larger than 1900 MB into sequentially uploaded parts named `<original-filename>.part.aa`, `.part.ab`, and so on.
 
 ## Completed
-- Added a first-run helper that prompts for credentials without echoing secrets, creates `.env` without overwriting, and builds the release binary without performing Telegram actions.
-- Added a user-facing setup guide and ignore rules for session databases, sidecars, and lock files.
+- Added bounded streaming split into 1,900,000,000-byte parts.
+- Added sequential upload orchestration; smaller files retain the existing upload path.
+- Large-file inputs and generated parts are retained, even when `DELETE_SOURCE=true`.
+- Added tests for suffix order, part boundaries and bytes, source retention, collision handling, and the exact threshold.
+- Documented the behavior in `docs/setup.md`.
 
 ## Changes
-- `helper/setup-rust.sh`: fresh-terminal setup flow and release build.
-- `docs/setup.md`: user-facing setup and usage guide.
-- `.gitignore`: ignore local SQLite sessions, sidecars, and session lock files.
+- `src/main.rs`: split-file logic and multi-part upload sequence.
+- `docs/setup.md`: large-file behavior and retained-part semantics.
 
 ## Decisions and context
-- Existing bot/user authentication behavior is retained; the helper configures separate default sessions (`telegram-bot.session` and `telegram.session`).
-- Setup helper prompts for API credentials only when `.env` is absent, uses mode-specific default session paths, keeps `.env` owner-readable only, and never starts login/upload.
-- Existing `.env` and session contents were not read or modified. `.env` is already tracked in this worktree, so the new ignore rule cannot untrack it; this was left untouched.
+- Splitting happens only when size is greater than 1,900,000,000 bytes (decimal 1900 MB).
+- Parts are streamed with a 64 KiB buffer, written beside the input, and opened with create-new semantics; existing files are never overwritten.
+- Every part is sent as a separate Telegram document with the CLI caption. The original and all completed parts remain on disk for retry.
+- No live Telegram upload was performed.
 
 ## Verification
-- `bash -n helper/setup-rust.sh`: passed.
-- `./helper/setup-rust.sh --help`: passed.
-- `python /home/patrick/.agents/skills/goal-persistence/scripts/goal.py verify 11`: passed.
-- `./helper/setup-rust.sh`: passed with existing `.env` preserved; `cargo build --release` succeeded.
-- `git check-ignore -v session/telegram-bot.session dazz.session.lock`: both matched the new ignore rules.
+- `cargo fmt -- --check`: passed.
+- `cargo test split_file`: 2 passed.
+- `cargo test`: 17 passed.
+- `cargo clippy --all-targets --all-features -- -D warnings`: passed.
+- `cargo build`: passed.
+- `python /home/patrick/.agents/skills/goal-persistence/scripts/goal.py verify 12`: passed.
 - `git diff --check`: passed.
-- No live Telegram authentication or upload was performed.
+- No live Telegram upload performed.
 
 ## Remaining work
-The interactive first-run branch was not exercised because a private `.env` already exists. A fresh run will prompt for credentials locally; live authentication and uploads remain manual.
+None for implementation. A live upload of an actual >1900 MB file remains untested and requires user credentials, network, and an appropriate destination.
